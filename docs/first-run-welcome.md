@@ -182,3 +182,9 @@ instructions makes no configuration change and never records the welcome
 acknowledgement. Actual Finder setup remains the separate, explicitly invoked
 installer and its existing safety checks; the welcome does not launch an
 installer, modify files, change scanner policy, or alter user preferences.
+
+Browser detection during the welcome is read-only: it checks supported browsers
+registered with macOS for executable application bundles and reports when none
+are found. It does not launch browsers, request permissions, start a scan, or
+change PDF preferences. The separate explicit save action still verifies the
+chosen browser before changing the saved destination.

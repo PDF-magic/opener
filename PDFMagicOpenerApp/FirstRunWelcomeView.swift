@@ -267,6 +267,21 @@ struct FirstRunWelcomeView: View {
               Text("Choose which browser opens PDFs after a successful scan. This does not change the macOS default PDF handler.")
                 .foregroundStyle(.secondary)
 
+              Text("Detection checks supported browsers registered with macOS. It does not open browsers, request permissions, change your PDF application, or start a scan.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("firstRunBrowserDetectionPrivacy")
+
+              if !browserChoiceLoaded {
+                Text("Checking for installed browsers…")
+                  .foregroundStyle(.secondary)
+                  .accessibilityIdentifier("firstRunBrowserDetectionPending")
+              } else if installedBrowserOptions.isEmpty {
+                Text("No supported registered browsers were detected. You can review browser options later in Preferences.")
+                  .foregroundStyle(.secondary)
+                  .accessibilityIdentifier("firstRunNoBrowsersDetected")
+              }
+
               Picker("Browser for scanned PDFs", selection: $selectedBrowserID) {
                 Text("Choose an installed browser").tag("")
                 ForEach(installedBrowserOptions) { option in

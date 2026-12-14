@@ -109,6 +109,23 @@ class FirstRunWelcomeTests(unittest.TestCase):
     self.assertIn("values.isSymbolicLink != true", helper)
     self.assertNotIn("LSSetDefault", source)
 
+  def test_first_run_browser_detection_explains_pending_empty_and_read_only_states(self):
+    source = WELCOME.read_text(encoding="utf-8")
+    for expected in (
+      "if !browserChoiceLoaded",
+      "else if installedBrowserOptions.isEmpty",
+      'accessibilityIdentifier("firstRunBrowserDetectionPending")',
+      'accessibilityIdentifier("firstRunNoBrowsersDetected")',
+      'accessibilityIdentifier("firstRunBrowserDetectionPrivacy")',
+      "supported browsers registered with macOS",
+      "does not open browsers, request permissions, change your PDF application, or start a scan",
+    ):
+      with self.subTest(expected=expected):
+        self.assertIn(expected, source)
+    ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    self.assertIn("tests/first-run/browsers.swift", ci)
+    self.assertIn("TestFirstRunBrowsers", ci)
+
   def test_default_handler_change_is_optional_not_accepted_on_continue(self):
     source = WELCOME.read_text(encoding="utf-8")
     opt_out = (
