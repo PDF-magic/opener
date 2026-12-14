@@ -219,6 +219,8 @@ jobs:
           python-version: "3.11"
       - name: Check documentation naming and links
         run: python3 scripts/check-docs-layout.py
+      - name: Verify benchmark observation documentation and evidence links
+        run: python3 tests/performance/results-docs.py -v
       - name: Verify troubleshooting instructions and scan safety boundaries
         run: PYTHONPATH=. python3 tests/general/troubleshooting-docs.py -v
       - name: Verify Developer ID signing contract without credentials
@@ -1381,6 +1383,8 @@ jobs:
           "$RUNNER_TEMP/TestInitialConfiguration"
           xcrun swiftc -parse-as-library -warnings-as-errors PDFMagicOpenerApp/FirstRunWelcomeState.swift tests/first-run/welcome.swift -o "$RUNNER_TEMP/TestFirstRunWelcome"
           "$RUNNER_TEMP/TestFirstRunWelcome"
+          xcrun swiftc -parse-as-library -warnings-as-errors PDFMagicOpenerApp/DefaultPDFBrowserPreferences.swift PDFMagicOpenerApp/ScanProgressPreference.swift tests/first-run/browsers.swift -o "$RUNNER_TEMP/TestFirstRunBrowsers"
+          "$RUNNER_TEMP/TestFirstRunBrowsers"
           xcrun swiftc -parse-as-library -warnings-as-errors PDFMagicOpenerApp/FirstRunScannerInstallation.swift tests/first-run/scanner-installation.swift -o "$RUNNER_TEMP/TestFirstRunScannerInstallation"
           "$RUNNER_TEMP/TestFirstRunScannerInstallation"
           xcrun swiftc -parse-as-library -warnings-as-errors PDFMagicOpenerApp/ScanProgressPreference.swift tests/first-run/profile-choice.swift -o "$RUNNER_TEMP/TestFirstRunProfileChoice"

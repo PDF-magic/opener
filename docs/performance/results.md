@@ -10,6 +10,10 @@ jobs preserve the output and measurement context; values are intentionally
 
 | Workload / measured boundary | Recorded results | Samples and provenance |
 | --- | --- | --- |
+| [Small text PDF](../pdf/small-text-performance.md), supervised structure parser, synthetic one-page, 589-byte document | Median **78.670 ms**; nearest-rank p90 **81.597 ms** | 5 samples; Ubuntu; [successful job](https://github.com/PDF-magic/opener/actions/runs/41333707915/job/124928969306) |
+| [Embedded objects](../pdf/many-embedded-objects-benchmark.md), passive inspection of 256 image objects and 24 attachments | Median **29.097 ms**; p90 **29.308 ms** | 3 samples; Ubuntu; [successful job](https://github.com/PDF-magic/opener/actions/runs/41333707915/job/124928969306) |
+| [Enhanced structure](../enhanced/structural-benchmark.md), strict structure parsing of a synthetic one-page, 589-byte document | Median **52.340 ms**; p90 **53.334 ms** | 3 samples; Ubuntu; [successful job](https://github.com/PDF-magic/opener/actions/runs/41333707915/job/124928969306) |
+| [Application launch](app-launch.md), debug SwiftUI preferences process from spawn to first appearance | Median **387.667 ms**; p90 **456.493 ms** | 3 samples after 1 warmup; macOS; [successful job](https://github.com/PDF-magic/opener/actions/runs/41333707915/job/124929061199) |
 | [Medium PDF](medium-pdf.md), real supervised structure parser, synthetic 128-page, 4,209,653-byte document | Median **110.378 ms**; nearest-rank p95 **115.531 ms** | 3 runs after 1 warmup; Ubuntu, Python 3.11; [successful job](https://github.com/PDF-magic/opener/actions/runs/41333707830/job/124928967741) |
 | [First versus repeated scan](cold-warm-scans.md), separate real `clamscan` process for each pass of an inert one-page PDF | Median first scan **10.113 ms**; repeat **9.941 ms**; median *paired* repeat-minus-first **+0.047 ms** | 3 pairs after 1 calibration pair; Ubuntu with a temporary one-signature database; [successful job](https://github.com/PDF-magic/opener/actions/runs/41333707914/job/124928968047) |
 | [Scanner CPU](cpu-usage.md), one real `clamscan` child including signature loading | Median wall **20.506 ms**, child CPU **13.443 ms**, CPU-to-wall **65.59%** | 3 samples after 1 warmup; Ubuntu, temporary one-signature database; [successful job](https://github.com/PDF-magic/opener/actions/runs/41333707971/job/124928968680) |
@@ -33,7 +37,10 @@ percentage describes one child process (not host CPU load), and the RSS
 values describe the child process, not the entire application. A tiny
 synthetic CI signature database can radically change scanner initialization
 and memory usage relative to a real complete signature set. The UI child
-does not perform malware scanning.
+does not perform malware scanning. The application-launch observation measures
+only the debug preferences process, not PDF opening. The parsing and inspection
+workloads differ in size and process boundaries; their medians are not directly
+comparable. Small-sample percentiles are sensitive to runner conditions.
 
 ## Relative regression gate — separate paired run
 
@@ -57,7 +64,7 @@ CI job above. The threshold is a regression safeguard, not a promised latency.
 
 There is no verified representative **macOS, full-signature, end-to-end
 PDF-open** latency result in this record. Nor are mock-clock unit-test numbers
-valid speed evidence. Other opt-in benchmarks (including app launch,
+valid speed evidence. Other opt-in benchmarks (including
 signature-database loading, scanned-image PDF, large PDFs, Maximum
 sanitization, and temporary disk usage) have their own harnesses or
 documentation, but **no numerical results are asserted here** without a
