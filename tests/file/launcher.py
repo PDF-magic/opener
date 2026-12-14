@@ -143,9 +143,18 @@ class FileLauncherTests(unittest.TestCase):
         self.assertIn("launch_clean_file(path, target_app=destination if is_pdf else None)", source)
         self.assertIn("destination = intended_destination(path)", source)
         quarantine = source.index("    remove_quarantine(path)\n")
+        # The shared verification helper must still check the selection and
+        # full identity/digest before the native handoff.
+        helper_start = source.index("    def verify_selected_file(")
+        helper_end = source.index("    cache_id = ", helper_start)
+        helper = source[helper_start:helper_end]
+        selection_check = "if symbolic_link_identity(item) != selection:"
+        integrity_check = helper.index("verify_file_integrity(path, before, identity)")
+        self.assertLess(helper.index(selection_check), integrity_check)
+        self.assertGreater(helper.rindex(selection_check), integrity_check)
         # Quarantine stays intact, so the final identity/ctime check is strict.
         final_check = source.index(
-            "    verify_file_integrity(path, before, identity)",
+            "    with scanned_file_identity(identity):\n        verify_selected_file()\n",
             quarantine)
         launch = source.index("    launch_clean_file(path, target_app=destination if is_pdf else None)", final_check)
         self.assertLess(quarantine, final_check)
