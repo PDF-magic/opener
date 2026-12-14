@@ -67,6 +67,7 @@ UNREADABLE_SCAN_INPUT_MESSAGE = 'The selected file is unreadable; opening was st
 NONEXISTENT_SCAN_INPUT_MESSAGE = 'The selected file or application does not exist; opening was stopped.'
 MOUNTED_VOLUME_UNAVAILABLE_MESSAGE = 'The selected filesystem volume is unavailable; opening was stopped.'
 SCAN_INPUT_BECAME_UNAVAILABLE_MESSAGE = 'The selected file became unavailable during scanning; opening was stopped.'
+FILE_CHANGED_MESSAGE = 'The file changed while checking it; opening was stopped. Try again.'
 
 # Only these fixed, path-free errors may appear in scan diagnostics.
 # Unexpected system or scanner exceptions may contain private source paths.
@@ -89,7 +90,7 @@ SAFE_SCAN_FAILURES = frozenset((
     'The scanner flagged a suspicious or unscannable item; opening was stopped.',
     'The malware scan could not finish; opening was stopped.',
     'The malware scan did not confirm a complete scan; opening was stopped.',
-    'The file changed while checking it; opening was stopped. Try again.',
+    FILE_CHANGED_MESSAGE,
     'The clean scan cache could not be verified; opening was stopped.',
     'ClamAV scanner version could not be verified. Reinstall ClamAV before opening files.',
     'Unsupported ClamAV scanner version. Install ClamAV 1.4 or 1.5 before opening files.',
@@ -634,7 +635,7 @@ def verify_file_integrity(path, original_digest, original_identity,
     try:
         if (current_identity() != expected or fingerprint(path) != original_digest
                 or current_identity() != expected):
-            raise RuntimeError('The file changed while checking it; opening was stopped. Try again.')
+            raise RuntimeError(FILE_CHANGED_MESSAGE)
     except OSError as error:
         # The file or app member can disappear or lose access during a scan.
         # Never leak the OS path, accept a verdict, reuse a cache, or open it.
@@ -977,10 +978,19 @@ def supported_request_path(item):
     return path
 
 
+class PDFMetadataChanged(Exception):
+    """Request one new verification of the same PDF after a ctime-only change."""
+
+    def __init__(self, identity, digest, destination):
+        self.identity = identity
+        self.digest = digest
+        self.destination = destination
+
+
 def _scan_and_open(item, scanner, *, source_url=None, protection_level=None,
                    browser_download_identifier=None, policy_snapshot=None,
                    force_rescan=False, expected_fingerprint=None, scan_only=False,
-                   expected_selection=None):
+                   expected_selection=None, retry_snapshot=None):
     # The admission-time snapshot persists across queue waits and handoff.
     if policy_snapshot is None:
         policy_snapshot = ACTIVE_SCAN_POLICY.snapshot()
@@ -1027,23 +1037,46 @@ def _scan_and_open(item, scanner, *, source_url=None, protection_level=None,
     # default PDF handler (which may recursively invoke this opener).
     fallback = (pdf_fallback_application(primary=destination)
                 if is_pdf and not scan_only else None)
-    if not scan_only:
+    if not scan_only and (retry_snapshot is None or destination != retry_snapshot.destination):
         record_scan_destination(destination)
     identity = file_identity(path)
     before = fingerprint(path)
+    if retry_snapshot is not None and (
+            tuple(entry[:-1] for entry in identity) != retry_snapshot.identity
+            or before != retry_snapshot.digest):
+        raise RuntimeError(FILE_CHANGED_MESSAGE)
     if expected_fingerprint is not None and before != expected_fingerprint:
         raise RuntimeError(GENERATED_OUTPUT_CHANGED_MESSAGE)
-    if file_identity(path) != identity or symbolic_link_identity(item) != selection:
-        raise RuntimeError('The file changed while checking it; opening was stopped. Try again.')
+    # Launch Services can update a PDF's last-used metadata while delivering
+    # the open event. Restart the native request once if ctime alone changed.
+    # Both the new baseline and the final handoff still require stable ctime.
+    can_retry_metadata_change = (
+        is_pdf and not force_rescan and retry_snapshot is None and sys.platform == 'darwin'
+        and os.environ.get(REQUESTING_APPLICATION_ENV) == 'PDF Magic Opener'
+    )
 
-    def verify_selected_file():
+    def check_metadata_change():
+        if not can_retry_metadata_change or symbolic_link_identity(item) != selection:
+            return
+        current = file_identity(path)
+        original_without_ctime = tuple(entry[:-1] for entry in identity)
+        if current != identity and tuple(entry[:-1] for entry in current) == original_without_ctime:
+            raise PDFMetadataChanged(original_without_ctime, before, destination)
+
+    if file_identity(path) != identity or symbolic_link_identity(item) != selection:
+        check_metadata_change()
+        raise RuntimeError(FILE_CHANGED_MESSAGE)
+
+    def verify_selected_file(*, allow_metadata_retry=True):
         try:
             if symbolic_link_identity(item) != selection:
-                raise RuntimeError('The file changed while checking it; opening was stopped. Try again.')
+                raise RuntimeError(FILE_CHANGED_MESSAGE)
             verify_file_integrity(path, before, identity)
             if symbolic_link_identity(item) != selection:
-                raise RuntimeError('The file changed while checking it; opening was stopped. Try again.')
+                raise RuntimeError(FILE_CHANGED_MESSAGE)
         except RuntimeError as error:
+            if allow_metadata_retry and str(error) == FILE_CHANGED_MESSAGE:
+                check_metadata_change()
             # Missing selected paths after admission cannot silently reuse a
             # clean cache. Preserve distinct changed-symlink and volume errors.
             if str(error) != NONEXISTENT_SCAN_INPUT_MESSAGE:
@@ -1077,11 +1110,11 @@ def _scan_and_open(item, scanner, *, source_url=None, protection_level=None,
                                 else policy_snapshot.other_timeout_seconds))
                 except subprocess.TimeoutExpired:
                     raise RuntimeError('The malware scan timed out; opening was stopped.')
-                # Revalidate before interpreting even an unclean scanner result:
-                # a vanished file is neither a clean scan nor a malware claim.
-                verify_selected_file()
                 detection = capture_detection(scan)
                 decision = decide_opening(detection)
+                # Revalidate before applying the verdict. A metadata update
+                # may restart a clean scan, but must never retry a denial.
+                verify_selected_file(allow_metadata_retry=decision.allowed)
                 if not decision.allowed:
                     failure = RuntimeError(decision.reason)
                     failure.scan_result = ScanResult(decision.detection_names)
@@ -1144,11 +1177,7 @@ def _scan_and_open(item, scanner, *, source_url=None, protection_level=None,
     # The native helper receives this exact root identity and rejects a
     # replacement immediately before its NSWorkspace handoff.
     with scanned_file_identity(identity):
-        if symbolic_link_identity(item) != selection:
-            raise RuntimeError('The file changed while checking it; opening was stopped. Try again.')
-        verify_file_integrity(path, before, identity)
-        if symbolic_link_identity(item) != selection:
-            raise RuntimeError('The file changed while checking it; opening was stopped. Try again.')
+        verify_selected_file()
         try:
             launch_clean_file(path, target_app=destination if is_pdf else None)
         except (OSError, subprocess.SubprocessError, RuntimeError) as error:
@@ -1159,7 +1188,7 @@ def _scan_and_open(item, scanner, *, source_url=None, protection_level=None,
             # handed to a different user-selected PDF application.
             verify_local_file_available(path)
             record_scan_destination(verified_fallback)
-            verify_selected_file()
+            verify_selected_file(allow_metadata_retry=False)
             try:
                 launch_clean_file(path, target_app=verified_fallback)
             except (OSError, subprocess.SubprocessError, RuntimeError) as fallback_error:
@@ -1266,14 +1295,16 @@ def scan_and_open(item, scanner, *, source_url=None, protection_level=None, brow
     with scan_slot():
         if symbolic_link_identity(item) != selection:
             raise RuntimeError('The file changed while checking it; opening was stopped. Try again.')
-        if source_url is None and protection_level is None and browser_download_identifier is None:
-            return _scan_and_open(item, scanner, policy_snapshot=policy_snapshot,
-                                  expected_selection=selection)
-        return _scan_and_open(item, scanner, source_url=source_url,
-                              protection_level=protection_level,
-                              browser_download_identifier=browser_download_identifier,
-                              policy_snapshot=policy_snapshot,
-                              expected_selection=selection)
+        options = dict(policy_snapshot=policy_snapshot, expected_selection=selection)
+        if source_url is not None or protection_level is not None or browser_download_identifier is not None:
+            options.update(source_url=source_url, protection_level=protection_level,
+                           browser_download_identifier=browser_download_identifier)
+        try:
+            return _scan_and_open(item, scanner, **options)
+        except PDFMetadataChanged as change:
+            # Finder may apply more than one metadata update during handoff.
+            time.sleep(0.5)
+            return _scan_and_open(item, scanner, retry_snapshot=change, **options)
 
 
 def safe_scan_failure(error):
