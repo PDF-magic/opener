@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 
 __import__('src.module-loader')
 from src.scan.scan_history_metadata import (
@@ -23,8 +24,12 @@ class PrivateBrowsingHistoryTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name) / "scan-history"
         self.database = self.folder / "scan-history.sqlite3"
+        self.now = 1_800_000_000.0
+        clock = mock.patch("src.scan.scan_history_metadata.time.time", return_value=self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
         self.record = {
-            "scanned_at": 1793448000.0,
+            "scanned_at": self.now,
             "final_status": ScanResultStatus.clean,
             "scanner_version": "1.5.0",
             "database_path": self.database,
@@ -86,13 +91,28 @@ class PrivateBrowsingHistoryTests(unittest.TestCase):
             **self.record, browsing_context=BrowserScanContext.REGULAR,
             history_enabled=True
         ), True)
-        self.assertEqual(self.rows(), [(1793448000.0, "clean", "1.5.0", "built-in")])
+        self.assertEqual(self.rows(), [(self.now, "clean", "1.5.0", "built-in")])
         with sqlite3.connect(self.database) as connection:
             columns = [row[1] for row in connection.execute(
                 "PRAGMA table_xinfo(scan_history)"
             )]
         self.assertEqual(columns, ["id", "scanned_at", "final_status",
                                    "scanner_version", "protection_profile_id"])
+
+    def test_regular_opted_in_append_expires_old_history_but_keeps_current(self):
+        day = 86400
+        stale = self.now - 30 * day - 1
+        cutoff = self.now - 30 * day
+        with mock.patch("src.scan.scan_history_metadata.time.time", return_value=cutoff):
+            for at in (stale, cutoff):
+                store_scan_metadata(**{**self.record, "scanned_at": at})
+        self.assertEqual([row[0] for row in self.rows()], [stale, cutoff])
+
+        self.assertTrue(store_browser_scan_metadata(
+            **self.record, browsing_context=BrowserScanContext.REGULAR,
+            history_enabled=True,
+        ))
+        self.assertEqual([row[0] for row in self.rows()], [cutoff, self.now])
 
     def test_browser_integration_is_inactive_and_private_access_excluded(self):
         root = ROOT / "extensions"
