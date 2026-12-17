@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 
 __import__('src.module-loader')
 from src.scan.scan_history_metadata import ScanHistoryStorageError, store_scan_metadata
@@ -74,7 +75,8 @@ class ScanHistoryPrivacyTests(unittest.TestCase):
                 self.assertFalse(self.database.exists())
 
     def test_disk_stores_only_canonical_metadata_and_no_payload(self):
-        self.save()
+        with mock.patch("src.scan.scan_history_metadata.time.time", return_value=1793448000):
+            self.save()
         with sqlite3.connect(self.database) as connection:
             columns = tuple(row[1] for row in connection.execute(
                 "PRAGMA table_xinfo(scan_history)"
