@@ -25,6 +25,7 @@ from functools import wraps
 from dataclasses import dataclass, field
 import fcntl
 import hashlib
+import json
 from file_launcher import (PDF_DEFAULT_BROWSER_UNAVAILABLE_MESSAGE,
                            PDF_TARGET_UNAVAILABLE_MESSAGE,
                            PDF_TARGET_VERIFICATION_MESSAGE,
@@ -41,6 +42,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -54,6 +56,11 @@ CACHE_DB = INSTALL_DIR / 'clean-scan-cache.sqlite3'
 SCAN_REQUEST_DB = INSTALL_DIR / 'scan-requests.sqlite3'
 CACHE_TTL = 90 * 24 * 60 * 60
 MAX_CONCURRENT_SCANS = 2
+THUMBNAIL_SCAN_FLAG = '--scan-for-thumbnail'
+THUMBNAIL_SCAN_BYTES = 1024 * 1024
+THUMBNAIL_SCAN_TIMEOUT = 90
+THUMBNAIL_QUEUE_TIMEOUT = 10
+THUMBNAIL_RESULT_LIFETIME = 30
 # A version probe outside an active scan must share the same cross-process cap.
 _ACTIVE_SCAN_SLOT = ContextVar('active_scan_slot', default=False)
 REQUESTING_APPLICATION_ENV = 'PDF_MAGIC_REQUESTING_APPLICATION'
@@ -177,7 +184,7 @@ class LaunchFailedError(RuntimeError):
 
 
 @contextmanager
-def scan_slot():
+def scan_slot(*, wait_timeout_seconds=None):
     """Wait for one of two cross-process slots shared by Finder and the native app.
 
     Advisory locks are held on open file descriptors, so an interrupted process
@@ -189,7 +196,11 @@ def scan_slot():
     if (slot_dir.is_symlink() or not slot_dir.is_dir()
             or slot_dir.stat().st_uid != os.getuid()):
         raise RuntimeError('The scan queue is unavailable; opening was stopped.')
+    deadline = (time.monotonic() + wait_timeout_seconds
+                if wait_timeout_seconds is not None else None)
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RuntimeError('The scan queue is unavailable; opening was stopped.')
         for index in range(MAX_CONCURRENT_SCANS):
             lock_path = slot_dir / f'slot-{index}.lock'
             flags = os.O_CREAT | os.O_RDWR | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0)
@@ -980,7 +991,7 @@ def supported_request_path(item):
 def _scan_and_open(item, scanner, *, source_url=None, protection_level=None,
                    browser_download_identifier=None, policy_snapshot=None,
                    force_rescan=False, expected_fingerprint=None, scan_only=False,
-                   expected_selection=None):
+                   expected_selection=None, cache_scan_result=True):
     # The admission-time snapshot persists across queue waits and handoff.
     if policy_snapshot is None:
         policy_snapshot = ACTIVE_SCAN_POLICY.snapshot()
@@ -998,6 +1009,8 @@ def _scan_and_open(item, scanner, *, source_url=None, protection_level=None,
         request_kwargs['browser_download_identifier'] = browser_download_identifier
     request = ScanRequest.from_path(path, **request_kwargs)
     is_pdf = path.is_file() and request.file_type == 'pdf'
+    if not cache_scan_result and not scan_only:
+        raise ValueError("Only a scan-only request may opt out of the clean cache.")
     if scan_only and (not is_pdf or not force_rescan or expected_fingerprint is None):
         raise RuntimeError('Only a fresh generated PDF can be scanned without opening.')
     # Check the entire fixed argv before touching the clean cache, audit
@@ -1066,7 +1079,7 @@ def _scan_and_open(item, scanner, *, source_url=None, protection_level=None,
     # Do not serialize an already cached clean hit. For a miss, a cross-process
     # lock prevents another identical-content request from racing its scan.
     if requires_scan():
-        with active_scan_lock(cache_id):
+        with (active_scan_lock(cache_id) if cache_scan_result else nullcontext()):
             # Recheck after waiting: the selected file may have changed.
             verify_selected_file()
             # Only a completed clean result under this exact policy is reusable.
@@ -1091,7 +1104,8 @@ def _scan_and_open(item, scanner, *, source_url=None, protection_level=None,
                                      if signature_version_before == signature_version_after else None)
                 performed_scan = True
                 scanner_version = scan_engine_version(scanner)
-                remember_clean(cache_id, scanner_version, signature_version)
+                if cache_scan_result:
+                    remember_clean(cache_id, scanner_version, signature_version)
     verify_selected_file()
     if force_rescan and not performed_scan:
         raise RuntimeError('The malware scan did not confirm a complete scan; opening was stopped.')
@@ -1106,8 +1120,7 @@ def _scan_and_open(item, scanner, *, source_url=None, protection_level=None,
     if is_pdf:
         verify_local_file_available(path)
     if scan_only:
-        # The optional Save action performs a fresh scan without choosing,
-        # recording, or launching an application. No opening audit is emitted.
+        # Fresh scan-only requests never choose, record, or launch an app.
         if scan_result.from_cache is not False:
             raise RuntimeError('A fresh generated PDF scan is required.')
         verify_selected_file()
@@ -1332,26 +1345,105 @@ def main(items):
     return result
 
 
-def run_scan_requests(requests):
-    watch_parent_lifetime()
-    # The installer holds this lock when the optional updater is configured.
-    # In-flight scans finish before an update and new ones wait for it to finish.
+@contextmanager
+def installation_read_lock():
+    # The optional updater holds this lock while replacing installed helpers.
     lock = INSTALL_DIR / 'repository-update/install.lock'
     try:
         descriptor = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        return main(requests)
+        yield
+        return
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
             raise OSError('Invalid application update lock')
         fcntl.flock(descriptor, fcntl.LOCK_SH)
-        return main(requests)
+        yield
     finally:
         os.close(descriptor)
 
 
+def run_scan_requests(requests):
+    watch_parent_lifetime()
+    with installation_read_lock():
+        return main(requests)
+
+
+def thumbnail_result(status, **fields):
+    return {'protocolVersion': 1, 'status': status, **fields}
+
+
+@cancellable_scan
+def scan_thumbnail_bytes(contents):
+    """Fresh no-launch verdict for an explicit, bounded immutable PDF snapshot."""
+    if (type(contents) is not bytes or not 6 <= len(contents) <= THUMBNAIL_SCAN_BYTES
+            or not contents.startswith(b'%PDF-')):
+        return thumbnail_result('denied')
+    try:
+        # The supplied bytes are the entire input. No path, URL, chosen viewer,
+        # output location or caller-tunable scanner flags are accepted.
+        with installation_read_lock(), scan_slot(wait_timeout_seconds=THUMBNAIL_QUEUE_TIMEOUT):
+            try:
+                scanner = scanner_path()
+                engine = require_supported_scanner_version(scanner)
+                check_database()
+                signatures = read_signature_database_version()
+            except (OSError, RuntimeError):
+                return thumbnail_result('unavailable')
+            if not signatures or len(signatures) > 96 or len(engine) > 32:
+                return thumbnail_result('unavailable')
+            policy = ACTIVE_SCAN_POLICY.snapshot()
+            policy = ScanSecurityPolicySnapshot(
+                min(THUMBNAIL_SCAN_TIMEOUT, policy.pdf_timeout_seconds), policy.other_timeout_seconds)
+            temporary_root = '/private/tmp' if sys.platform == 'darwin' else '/tmp'
+            with tempfile.TemporaryDirectory(prefix='pdf-magic-thumb-', dir=temporary_root) as directory:
+                pdf = Path(directory).resolve() / 'snapshot.pdf'
+                fd = os.open(pdf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, 'wb') as file:
+                    file.write(contents)
+                result = _scan_and_open(
+                    pdf, scanner, policy_snapshot=policy, force_rescan=True,
+                    expected_fingerprint=_fingerprint_generated_pdf_bytes(contents),
+                    scan_only=True, cache_scan_result=False,
+                )
+                check_database()
+                if (result.status != 'clean' or result.from_cache is not False
+                        or result.effective_policy_id != EFFECTIVE_POLICY_ID
+                        or result.scanner_version != engine
+                        or result.signature_database_version != signatures
+                        or read_signature_database_version() != signatures
+                        or require_supported_scanner_version(scanner) != engine):
+                    return thumbnail_result('denied')
+                completed = int(time.time())
+                return thumbnail_result(
+                    'clean', sha256=hashlib.sha256(contents).hexdigest(),
+                    effectivePolicy=EFFECTIVE_POLICY_ID, scannerVersion=engine,
+                    signatureDatabase=signatures, scannedAt=completed,
+                    expiresAt=completed + THUMBNAIL_RESULT_LIFETIME,
+                )
+    except (OSError, RuntimeError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+        # Scanner output and exceptions can contain private temporary paths.
+        return thumbnail_result('denied')
+
+
+def run_thumbnail_cli(args, source, destination):
+    if args != [THUMBNAIL_SCAN_FLAG]:
+        result = thumbnail_result('denied')
+    elif sys.platform != 'darwin':
+        result = thumbnail_result('unavailable')
+    else:
+        try:
+            result = scan_thumbnail_bytes(source.read(THUMBNAIL_SCAN_BYTES + 1))
+        except (OSError, ScanCancelled):
+            result = thumbnail_result('denied')
+    print(json.dumps(result, separators=(',', ':')), file=destination)
+    return 0 if result['status'] == 'clean' else 1
+
+
 if __name__ == '__main__':
+    if sys.argv[1:2] == [THUMBNAIL_SCAN_FLAG]:
+        sys.exit(run_thumbnail_cli(sys.argv[1:], sys.stdin.buffer, sys.stdout))
     try:
         requests = parse_scan_requests(sys.argv[1:])
     except ValueError:
