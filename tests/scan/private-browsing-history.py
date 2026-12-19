@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 __import__('src.module-loader')
 from src.scan.scan_history_metadata import (
@@ -23,6 +24,10 @@ class PrivateBrowsingHistoryTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name) / "scan-history"
         self.database = self.folder / "scan-history.sqlite3"
+        # Freeze retention's clock so the synthetic record never ages out.
+        clock = patch("src.scan.scan_history_metadata.time.time", return_value=1793448000.0)
+        clock.start()
+        self.addCleanup(clock.stop)
         self.record = {
             "scanned_at": 1793448000.0,
             "final_status": ScanResultStatus.clean,
