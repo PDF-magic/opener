@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 __import__('src.module-loader')
 from src.scan.scan_history_metadata import ScanHistoryStorageError, store_scan_metadata
@@ -29,6 +30,10 @@ COLUMNS = ("id", "scanned_at", "final_status", "scanner_version",
 
 class ScanHistoryPrivacyTests(unittest.TestCase):
     def setUp(self):
+        # Keep the fixture timestamps inside the 30-day retention window.
+        clock = patch("src.scan.scan_history_metadata.time.time", return_value=1793448000.0)
+        clock.start()
+        self.addCleanup(clock.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.folder = Path(tmp.name) / "private"
