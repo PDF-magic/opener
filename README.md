@@ -64,6 +64,8 @@ as a local file before this native workflow can scan and open it.
 To change which browser receives a PDF **after** a clean scan, follow the
 [step-by-step browser selection guide](docs/select-browser.md).
 
+For explicitly selected PDFs, the separate [scan-only thumbnail protocol](docs/thumbnail-scan-receipt.md) checks an immutable byte stream without choosing or launching any application. Desktop integration is not enabled here.
+
 Only after a clean scan and file-integrity checks does PDF Magic Opener
 hand the PDF to the **separately selected PDF-capable application** (Brave by
 default). Selecting the native PDF handler does not change the macOS default
